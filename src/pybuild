@@ -17,6 +17,7 @@ SCALAR_TYPE_MAP: Dict[str, str] = {
     "float": "double",
     "bool": "bool",
     "str": "const char *",
+    "Decimal": "PyDecimal",
     "None": "void",
 }
 
@@ -719,6 +720,218 @@ static const char *py_format_str(const char *fmt, ...) {
 """.strip()
 
 
+
+DECIMAL_RUNTIME_C = """
+#define PY_DEC_SCALE 10000LL
+
+typedef struct {
+    int64_t raw;
+} PyDecimal;
+
+static inline PyDecimal py_dec_from_int(int64_t v) {
+    return (PyDecimal){v * PY_DEC_SCALE};
+}
+
+static inline PyDecimal py_dec_from_double(double v) {
+    return (PyDecimal){(int64_t)llround(v * (double)PY_DEC_SCALE)};
+}
+
+static inline PyDecimal py_dec_from_str(const char *s) {
+    while (*s == ' ' || *s == '\t') s++;
+    int64_t sign = 1;
+    if (*s == '-') { sign = -1; s++; }
+    else if (*s == '+') { s++; }
+
+    int64_t whole = 0;
+    while (*s >= '0' && *s <= '9') {
+        whole = whole * 10 + (*s - '0');
+        s++;
+    }
+    int64_t frac = 0;
+    int64_t scale = 1;
+    if (*s == '.') {
+        s++;
+        int digits = 0;
+        while (*s >= '0' && *s <= '9') {
+            if (digits < 4) {
+                frac = frac * 10 + (*s - '0');
+                scale *= 10;
+                digits++;
+            } else if (digits == 4 && *s >= '5') {
+                frac += 1;
+                digits++;
+            }
+            s++;
+        }
+    }
+    while (scale < PY_DEC_SCALE) {
+        frac *= 10;
+        scale *= 10;
+    }
+    return (PyDecimal){sign * (whole * PY_DEC_SCALE + frac)};
+}
+
+static inline PyDecimal py_dec_add(PyDecimal a, PyDecimal b) {
+    return (PyDecimal){a.raw + b.raw};
+}
+
+static inline PyDecimal py_dec_sub(PyDecimal a, PyDecimal b) {
+    return (PyDecimal){a.raw - b.raw};
+}
+
+static inline PyDecimal py_dec_mul(PyDecimal a, PyDecimal b) {
+    __int128 prod = (__int128)a.raw * (__int128)b.raw;
+    int64_t half = prod >= 0 ? (PY_DEC_SCALE / 2) : -(PY_DEC_SCALE / 2);
+    return (PyDecimal){(int64_t)((prod + half) / PY_DEC_SCALE)};
+}
+
+static inline PyDecimal py_dec_div(PyDecimal a, PyDecimal b) {
+    if (b.raw == 0) {
+        fprintf(stderr, "ZeroDivisionError: Decimal division by zero\n");
+        exit(1);
+    }
+    __int128 num = (__int128)a.raw * PY_DEC_SCALE;
+    return (PyDecimal){(int64_t)(num / (__int128)b.raw)};
+}
+
+static inline PyDecimal py_dec_quantize(PyDecimal a, PyDecimal step) {
+    if (step.raw <= 0) return a;
+    int64_t q = step.raw;
+    int64_t rem = a.raw % q;
+    int64_t base = a.raw - rem;
+    if (rem >= 0 && rem * 2 >= q) base += q;
+    else if (rem < 0 && (-rem) * 2 >= q) base -= q;
+    return (PyDecimal){base};
+}
+
+static inline double py_dec_to_double(PyDecimal a) {
+    return (double)a.raw / (double)PY_DEC_SCALE;
+}
+
+static inline int64_t py_dec_to_int(PyDecimal a) {
+    return a.raw / PY_DEC_SCALE;
+}
+
+static inline const char *py_dec_to_str(PyDecimal a) {
+    char buf[64];
+    int64_t v = a.raw;
+    const char *neg = "";
+    if (v < 0) {
+        neg = "-";
+        v = -v;
+    }
+    int64_t whole = v / PY_DEC_SCALE;
+    int64_t frac = v % PY_DEC_SCALE;
+    if (frac == 0) {
+        snprintf(buf, sizeof(buf), "%s%" PRId64 ".00", neg, whole);
+    } else if (frac % 100 == 0) {
+        snprintf(buf, sizeof(buf), "%s%" PRId64 ".%02" PRId64, neg, whole, frac / 100);
+    } else {
+        snprintf(buf, sizeof(buf), "%s%" PRId64 ".%04" PRId64, neg, whole, frac);
+    }
+    return py_strdup(buf);
+}
+""".strip()
+
+
+
+
+JSON_RUNTIME_C = """
+static inline void py_json_escape_append(char **buf, size_t *len, size_t *cap, const char *s) {
+    while (*s) {
+        const char *esc = NULL;
+        char ch[2] = {*s, '\0'};
+        switch (*s) {
+            case '"':  esc = "\\\""; break;
+            case '\\': esc = "\\\\"; break;
+            case '\n': esc = "\\n"; break;
+            case '\r': esc = "\\r"; break;
+            case '\t': esc = "\\t"; break;
+            default:   esc = ch; break;
+        }
+        size_t elen = strlen(esc);
+        if (*len + elen + 1 >= *cap) {
+            *cap = (*cap == 0 ? 256 : *cap * 2) + elen;
+            *buf = (char *)realloc(*buf, *cap);
+            if (!*buf) exit(1);
+        }
+        memcpy(*buf + *len, esc, elen);
+        *len += elen;
+        (*buf)[*len] = '\0';
+        s++;
+    }
+}
+
+static inline const char *py_json_dumps_str_int(const StrIntDict *d) {
+    size_t cap = 256, len = 1;
+    char *buf = (char *)malloc(cap);
+    if (!buf) exit(1);
+    buf[0] = '{';
+    buf[1] = '\0';
+    for (size_t i = 0; i < d->len; i++) {
+        if (i > 0) py_json_escape_append(&buf, &len, &cap, ", ");
+        py_json_escape_append(&buf, &len, &cap, "\"");
+        py_json_escape_append(&buf, &len, &cap, d->keys[i]);
+        py_json_escape_append(&buf, &len, &cap, "\": ");
+        char num[32];
+        snprintf(num, sizeof(num), "%" PRId64, d->values[i]);
+        py_json_escape_append(&buf, &len, &cap, num);
+    }
+    py_json_escape_append(&buf, &len, &cap, "}");
+    return py_str_intern(buf);
+}
+
+static inline const char *py_json_dumps_str_str(const StrStrDict *d) {
+    size_t cap = 256, len = 1;
+    char *buf = (char *)malloc(cap);
+    if (!buf) exit(1);
+    buf[0] = '{';
+    buf[1] = '\0';
+    for (size_t i = 0; i < d->len; i++) {
+        if (i > 0) py_json_escape_append(&buf, &len, &cap, ", ");
+        py_json_escape_append(&buf, &len, &cap, "\"");
+        py_json_escape_append(&buf, &len, &cap, d->keys[i]);
+        py_json_escape_append(&buf, &len, &cap, "\": \"");
+        py_json_escape_append(&buf, &len, &cap, d->values[i]);
+        py_json_escape_append(&buf, &len, &cap, "\"");
+    }
+    py_json_escape_append(&buf, &len, &cap, "}");
+    return py_str_intern(buf);
+}
+
+static inline StrStrDict py_json_loads_str_str(const char *s) {
+    StrStrDict out = str_str_dict_new();
+    const char *p = s;
+    while (*p) {
+        const char *k1 = strchr(p, '"');
+        if (!k1) break;
+        const char *k2 = strchr(k1 + 1, '"');
+        if (!k2) break;
+        size_t klen = (size_t)(k2 - (k1 + 1));
+        char *key = (char *)malloc(klen + 1);
+        memcpy(key, k1 + 1, klen);
+        key[klen] = '\0';
+
+        const char *colon = strchr(k2 + 1, ':');
+        if (!colon) { free(key); break; }
+        const char *v1 = strchr(colon + 1, '"');
+        if (!v1) { free(key); break; }
+        const char *v2 = strchr(v1 + 1, '"');
+        if (!v2) { free(key); break; }
+        size_t vlen = (size_t)(v2 - (v1 + 1));
+        char *val = (char *)malloc(vlen + 1);
+        memcpy(val, v1 + 1, vlen);
+        val[vlen] = '\0';
+
+        str_str_dict_set(&out, py_str_intern(key), py_str_intern(val));
+        p = v2 + 1;
+    }
+    return out;
+}
+""".strip()
+
+
+
 class C17Transpiler(ast.NodeVisitor):
     """AST visitor emitting portable, standalone C17 code."""
 
@@ -736,6 +949,8 @@ class C17Transpiler(ast.NodeVisitor):
         self.uses_files: bool = False
         self.uses_math: bool = False
         self.uses_stdlib: bool = False
+        self.uses_decimal: bool = False
+        self.uses_json: bool = False
         self.uses_fstr_helper: bool = False
         self.tmp_counter: int = 0
 
@@ -766,6 +981,8 @@ class C17Transpiler(ast.NodeVisitor):
         if annotation is None:
             return "int64_t"
         if isinstance(annotation, ast.Name) and annotation.id in SCALAR_TYPE_MAP:
+            if annotation.id == "Decimal":
+                self.uses_decimal = True
             return SCALAR_TYPE_MAP[annotation.id]
         if isinstance(annotation, ast.Constant) and annotation.value is None:
             return "void"
@@ -908,6 +1125,12 @@ class C17Transpiler(ast.NodeVisitor):
         if self.uses_stdlib:
             headers.append(STDLIB_RUNTIME_C)
             headers.append("")
+        if self.uses_decimal:
+            headers.append(DECIMAL_RUNTIME_C)
+            headers.append("")
+        if self.uses_json:
+            headers.append(JSON_RUNTIME_C)
+            headers.append("")
         if self.uses_fstr_helper:
             headers.append(FSTRING_HELPER_C)
             headers.append("")
@@ -937,6 +1160,12 @@ class C17Transpiler(ast.NodeVisitor):
                 self.uses_math = True
             elif alias.name in ("os", "os.path", "time", "random"):
                 self.uses_stdlib = True
+            elif alias.name == "decimal":
+                self.uses_decimal = True
+            elif alias.name == "json":
+                self.uses_json = True
+                self.uses_dicts = True
+                self.uses_files = True
             elif alias.name not in ("typing", "__future__"):
                 raise ValueError(f"Unsupported import: {alias.name}")
 
@@ -951,6 +1180,14 @@ class C17Transpiler(ast.NodeVisitor):
             return
         if node.module in ("os", "os.path", "time", "random"):
             self.uses_stdlib = True
+            return
+        if node.module == "decimal":
+            self.uses_decimal = True
+            return
+        if node.module == "json":
+            self.uses_json = True
+            self.uses_dicts = True
+            self.uses_files = True
             return
         raise ValueError(f"Unsupported from-import: {node.module}")
 
@@ -1188,6 +1425,16 @@ class C17Transpiler(ast.NodeVisitor):
         if self._var_type(node.target.id) == "const char *" and isinstance(node.op, ast.Add):
             self.emit(f"{node.target.id} = py_str_concat({node.target.id}, {val});")
             return
+        if self._var_type(node.target.id) == "PyDecimal":
+            self.uses_decimal = True
+            val_dec = val if self._infer_type(node.value) == "PyDecimal" else (
+                f"py_dec_from_double({val})" if self._infer_type(node.value) == "double" else f"py_dec_from_int({val})"
+            )
+            fn_map = {ast.Add: "py_dec_add", ast.Sub: "py_dec_sub", ast.Mult: "py_dec_mul", ast.Div: "py_dec_div"}
+            for cls, fn in fn_map.items():
+                if isinstance(node.op, cls):
+                    self.emit(f"{node.target.id} = {fn}({node.target.id}, {val_dec});")
+                    return
         self.emit(f"{node.target.id} {op}= {val};")
 
     def visit_Return(self, node: ast.Return) -> None:
@@ -1379,6 +1626,13 @@ class C17Transpiler(ast.NodeVisitor):
                 elif inferred == "const char *":
                     fmt_chunks.append("%s")
                     c_args.append(expr_str)
+                elif inferred == "PyDecimal":
+                    if spec and spec.endswith(("f", "F")):
+                        fmt_chunks.append(f"%{spec}")
+                        c_args.append(f"py_dec_to_double({expr_str})")
+                    else:
+                        fmt_chunks.append("%s")
+                        c_args.append(f"py_dec_to_str({expr_str})")
                 elif inferred == "bool":
                     fmt_chunks.append("%s")
                     c_args.append(f'({expr_str} ? "True" : "False")')
@@ -1420,6 +1674,9 @@ class C17Transpiler(ast.NodeVisitor):
             elif inferred == "const char *":
                 fmt_parts.append("%s")
                 c_args.append(expr_str)
+            elif inferred == "PyDecimal":
+                fmt_parts.append("%s")
+                c_args.append(f"py_dec_to_str({expr_str})")
             elif inferred == "bool":
                 fmt_parts.append("%s")
                 c_args.append(f'({expr_str} ? "True" : "False")')
@@ -1492,11 +1749,19 @@ class C17Transpiler(ast.NodeVisitor):
                     return "const char *"
                 if node.func.id == "open":
                     return "FILE *"
+                if node.func.id == "Decimal":
+                    self.uses_decimal = True
+                    return "PyDecimal"
                 return self.functions.get(node.func.id, "int64_t")
             if isinstance(node.func, ast.Attribute):
                 attr = node.func.attr
                 if isinstance(node.func.value, ast.Name):
                     mod = node.func.value.id
+                    if mod == "json":
+                        if attr == "dumps":
+                            return "const char *"
+                        if attr in ("loads", "load"):
+                            return "StrStrDict"
                     if mod == "math":
                         return "double"
                     if mod == "time" and attr == "time":
@@ -1512,6 +1777,8 @@ class C17Transpiler(ast.NodeVisitor):
                     return "bool"
 
                 recv_type = self._infer_type(node.func.value)
+                if recv_type == "PyDecimal" and attr == "quantize":
+                    return "PyDecimal"
                 if recv_type == "FILE *" and attr == "read":
                     return "const char *"
                 if recv_type == "const char *":
@@ -1534,6 +1801,8 @@ class C17Transpiler(ast.NodeVisitor):
                         return "const char *"
                     return "int64_t"
         if isinstance(node, ast.BinOp):
+            if self._infer_type(node.left) == "PyDecimal" or self._infer_type(node.right) == "PyDecimal":
+                return "PyDecimal"
             if isinstance(node.op, ast.Add) and (
                 self._infer_type(node.left) == "const char *"
                 or self._infer_type(node.right) == "const char *"
@@ -1626,6 +1895,8 @@ class C17Transpiler(ast.NodeVisitor):
         if isinstance(node, ast.UnaryOp):
             operand = self._expr(node.operand)
             if isinstance(node.op, ast.USub):
+                if self._infer_type(node.operand) == "PyDecimal":
+                    return f"((PyDecimal){{-({operand}).raw}})"
                 return f"(-{operand})"
             if isinstance(node.op, ast.Not):
                 return f"(!{operand})"
@@ -1634,6 +1905,18 @@ class C17Transpiler(ast.NodeVisitor):
             right_t = self._infer_type(node.right)
             left = self._expr(node.left)
             right = self._expr(node.right)
+            if left_t == "PyDecimal" or right_t == "PyDecimal":
+                self.uses_decimal = True
+                l_dec = left if left_t == "PyDecimal" else (f"py_dec_from_double({left})" if left_t == "double" else f"py_dec_from_int({left})")
+                r_dec = right if right_t == "PyDecimal" else (f"py_dec_from_double({right})" if right_t == "double" else f"py_dec_from_int({right})")
+                if isinstance(node.op, ast.Add):
+                    return f"py_dec_add({l_dec}, {r_dec})"
+                if isinstance(node.op, ast.Sub):
+                    return f"py_dec_sub({l_dec}, {r_dec})"
+                if isinstance(node.op, ast.Mult):
+                    return f"py_dec_mul({l_dec}, {r_dec})"
+                if isinstance(node.op, ast.Div):
+                    return f"py_dec_div({l_dec}, {r_dec})"
             if isinstance(node.op, ast.Add) and (left_t == "const char *" or right_t == "const char *"):
                 return f"py_str_concat({left}, {right})"
             if isinstance(node.op, ast.Div):
@@ -1656,7 +1939,12 @@ class C17Transpiler(ast.NodeVisitor):
                 left_t = self._infer_type(left_node)
                 right_t = self._infer_type(comp)
 
-                if isinstance(op, (ast.Eq, ast.NotEq)) and (
+                if left_t == "PyDecimal" or right_t == "PyDecimal":
+                    self.uses_decimal = True
+                    l_dec = left if left_t == "PyDecimal" else (f"py_dec_from_double({left})" if left_t == "double" else f"py_dec_from_int({left})")
+                    r_dec = right if right_t == "PyDecimal" else (f"py_dec_from_double({right})" if right_t == "double" else f"py_dec_from_int({right})")
+                    parts.append(f"(({l_dec}).raw {self._cmp_symbol(op)} ({r_dec}).raw)")
+                elif isinstance(op, (ast.Eq, ast.NotEq)) and (
                     left_t == "const char *" or right_t == "const char *"
                 ):
                     cmp_op = "==" if isinstance(op, ast.Eq) else "!="
@@ -1702,6 +1990,24 @@ class C17Transpiler(ast.NodeVisitor):
                     if obj == "sys" and method == "exit":
                         code_expr = self._expr(node.args[0]) if node.args else "0"
                         return f"exit((int)({code_expr}))"
+
+                    if obj == "json":
+                        self.uses_json = True
+                        self.uses_dicts = True
+                        if method == "dumps" and len(node.args) >= 1:
+                            arg_t = self._infer_type(node.args[0])
+                            fn = "py_json_dumps_str_int" if arg_t == "StrIntDict" else "py_json_dumps_str_str"
+                            return f"{fn}(&{self._expr(node.args[0])})"
+                        if method == "loads" and len(node.args) == 1:
+                            return f"py_json_loads_str_str({self._expr(node.args[0])})"
+                        if method == "load" and len(node.args) == 1:
+                            self.uses_files = True
+                            return f"py_json_loads_str_str(py_file_read({self._expr(node.args[0])}))"
+                        if method == "dump" and len(node.args) >= 2:
+                            self.uses_files = True
+                            arg_t = self._infer_type(node.args[0])
+                            fn = "py_json_dumps_str_int" if arg_t == "StrIntDict" else "py_json_dumps_str_str"
+                            return f"py_file_write({self._expr(node.args[1])}, {fn}(&{self._expr(node.args[0])}))"
 
                     if obj == "math":
                         self.uses_math = True
@@ -1757,6 +2063,9 @@ class C17Transpiler(ast.NodeVisitor):
 
                 recv_type = self._infer_type(node.func.value)
                 recv_expr = self._expr(node.func.value)
+                if recv_type == "PyDecimal" and method == "quantize" and len(node.args) >= 1:
+                    self.uses_decimal = True
+                    return f"py_dec_quantize({recv_expr}, {self._expr(node.args[0])})"
                 if recv_type == "const char *":
                     if method == "strip" and len(node.args) == 0:
                         return f"py_str_strip({recv_expr})"
@@ -1799,19 +2108,36 @@ class C17Transpiler(ast.NodeVisitor):
                         return f"(int64_t)({arg_e}).len"
                     if arg_t == "const char *":
                         return f"(int64_t)strlen({arg_e})"
+                if node.func.id == "Decimal" and len(node.args) == 1:
+                    self.uses_decimal = True
+                    arg0 = node.args[0]
+                    arg_t = self._infer_type(arg0)
+                    if arg_t == "PyDecimal":
+                        return self._expr(arg0)
+                    if arg_t == "const char *":
+                        return f"py_dec_from_str({self._expr(arg0)})"
+                    if arg_t == "double":
+                        return f"py_dec_from_double({self._expr(arg0)})"
+                    return f"py_dec_from_int({self._expr(arg0)})"
                 if node.func.id == "int" and len(node.args) == 1:
                     arg0 = node.args[0]
+                    if self._infer_type(arg0) == "PyDecimal":
+                        return f"py_dec_to_int({self._expr(arg0)})"
                     if self._infer_type(arg0) == "const char *":
                         return f"(int64_t)strtoll({self._expr(arg0)}, NULL, 10)"
                     return f"(int64_t)({self._expr(arg0)})"
                 if node.func.id == "float" and len(node.args) == 1:
                     arg0 = node.args[0]
+                    if self._infer_type(arg0) == "PyDecimal":
+                        return f"py_dec_to_double({self._expr(arg0)})"
                     if self._infer_type(arg0) == "const char *":
                         return f"strtod({self._expr(arg0)}, NULL)"
                     return f"(double)({self._expr(arg0)})"
                 if node.func.id == "str" and len(node.args) == 1:
                     arg0 = node.args[0]
                     arg_t = self._infer_type(arg0)
+                    if arg_t == "PyDecimal":
+                        return f"py_dec_to_str({self._expr(arg0)})"
                     if arg_t == "const char *":
                         return self._expr(arg0)
                     self.uses_fstr_helper = True
@@ -1882,6 +2208,73 @@ def _compile_macos_universal(
     finally:
         arm64_slice.unlink(missing_ok=True)
         x64_slice.unlink(missing_ok=True)
+
+
+
+def requires_cpython_embed(source_text: str) -> bool:
+    tree = ast.parse(source_text)
+    dynamic_modules = {"tkinter", "sqlite3", "ctypes", "threading", "multiprocessing", "asyncio"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            return True
+        if isinstance(node, ast.Import):
+            if any(a.name.split(".")[0] in dynamic_modules for a in node.names):
+                return True
+        if isinstance(node, ast.ImportFrom) and node.module:
+            if node.module.split(".")[0] in dynamic_modules:
+                return True
+    return False
+
+
+def compile_cpython_embed(source: Path, target: str, release_root: Path, custom_out: Optional[str], clean_c: bool) -> None:
+    if target not in ("linux", "c-only"):
+        raise RuntimeError(
+            f"Script uses dynamic runtime modules (e.g. tkinter/sqlite3/classes) which require "
+            f"host Python headers; currently supported for '-t linux' or '-t c-only' (got '-t {target}')."
+        )
+    cython = shutil.which("cython3") or shutil.which("cython")
+    if not cython:
+        raise RuntimeError("cython3 is required for GUI/SQLite scripts. Install with: sudo apt install cython3 python3-dev")
+
+    import sysconfig
+    c_file = source.with_suffix(".c")
+    cmd_cy = [cython, "-3", "--embed", str(source), "-o", str(c_file)]
+    print(f"[cython-embed] {' '.join(cmd_cy)}")
+    subprocess.run(cmd_cy, check=True)
+
+    if target == "c-only":
+        return
+
+    out_dir = release_root / "linux"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / (custom_out or source.stem)
+
+    inc_dir = sysconfig.get_path("include")
+    plat_inc = sysconfig.get_path("platinclude")
+    py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    lib_dir = sysconfig.get_config_var("LIBDIR") or "/usr/lib/x86_64-linux-gnu"
+
+    cmd_cc = [
+        "gcc",
+        "-O2",
+        "-s",
+        f"-I{inc_dir}",
+        f"-I{plat_inc}",
+        str(c_file),
+        f"-L{lib_dir}",
+        f"-l{py_ver}",
+        "-lpthread",
+        "-ldl",
+        "-lutil",
+        "-lm",
+        "-o",
+        str(out_path),
+    ]
+    print(f"[build:linux-embed] {' '.join(cmd_cc)}")
+    subprocess.run(cmd_cc, check=True)
+    if clean_c:
+        c_file.unlink(missing_ok=True)
+    print(f"  -> Created {out_path}")
 
 
 def compile_target(
@@ -1978,8 +2371,23 @@ def main() -> None:
         print(f"Error: File not found: {args.source}", file=sys.stderr)
         sys.exit(1)
 
+    source_text = args.source.read_text(encoding="utf-8")
+    if requires_cpython_embed(source_text):
+        try:
+            compile_cpython_embed(
+                args.source,
+                args.target,
+                args.release_dir,
+                args.output if args.target != "all" else None,
+                args.clean_c,
+            )
+        except (RuntimeError, subprocess.CalledProcessError) as exc:
+            print(f"Build failed: {exc}", file=sys.stderr)
+            sys.exit(1)
+        return
+
     transpiler = C17Transpiler()
-    c_code = transpiler.transpile(args.source.read_text(encoding="utf-8"))
+    c_code = transpiler.transpile(source_text)
     c_file = args.source.with_suffix(".c")
     c_file.write_text(c_code, encoding="utf-8")
     print(f"[transpile] {args.source} -> {c_file}")
