@@ -1,0 +1,2004 @@
+#!/usr/bin/env python3
+"""Transpile type-annotated Python scripts to standalone C17 and cross-compile."""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+
+SCALAR_TYPE_MAP: Dict[str, str] = {
+    "int": "int64_t",
+    "float": "double",
+    "bool": "bool",
+    "str": "const char *",
+    "None": "void",
+}
+
+STR_RUNTIME_C = """
+typedef struct {
+    char **items;
+    size_t len;
+    size_t cap;
+} StrPool;
+
+static StrPool _py_str_pool = {NULL, 0, 0};
+
+static inline const char *py_str_intern(char *owned) {
+    if (!owned) {
+        fprintf(stderr, "Out of memory in py_str_intern\\n");
+        exit(1);
+    }
+    if (_py_str_pool.len >= _py_str_pool.cap) {
+        size_t new_cap = _py_str_pool.cap == 0 ? 32 : _py_str_pool.cap * 2;
+        char **tmp = (char **)realloc(_py_str_pool.items, new_cap * sizeof(char *));
+        if (!tmp) {
+            fprintf(stderr, "Out of memory in StrPool\\n");
+            exit(1);
+        }
+        _py_str_pool.items = tmp;
+        _py_str_pool.cap = new_cap;
+    }
+    _py_str_pool.items[_py_str_pool.len++] = owned;
+    return owned;
+}
+
+static inline void py_str_pool_free(void) {
+    for (size_t i = 0; i < _py_str_pool.len; i++) {
+        free(_py_str_pool.items[i]);
+    }
+    free(_py_str_pool.items);
+    _py_str_pool.items = NULL;
+    _py_str_pool.len = 0;
+    _py_str_pool.cap = 0;
+}
+
+static inline const char *py_strdup(const char *s) {
+    size_t len = strlen(s);
+    char *copy = (char *)malloc(len + 1);
+    if (!copy) {
+        fprintf(stderr, "Out of memory in py_strdup\\n");
+        exit(1);
+    }
+    memcpy(copy, s, len + 1);
+    return py_str_intern(copy);
+}
+
+static inline const char *py_str_concat(const char *a, const char *b) {
+    size_t la = strlen(a);
+    size_t lb = strlen(b);
+    char *out = (char *)malloc(la + lb + 1);
+    if (!out) {
+        fprintf(stderr, "Out of memory in py_str_concat\\n");
+        exit(1);
+    }
+    memcpy(out, a, la);
+    memcpy(out + la, b, lb + 1);
+    return py_str_intern(out);
+}
+
+static inline const char *py_str_slice(const char *s, int64_t start, bool has_start, int64_t stop, bool has_stop) {
+    int64_t n = (int64_t)strlen(s);
+    int64_t a = has_start ? (start < 0 ? n + start : start) : 0;
+    int64_t b = has_stop ? (stop < 0 ? n + stop : stop) : n;
+    if (a < 0) a = 0;
+    if (a > n) a = n;
+    if (b < 0) b = 0;
+    if (b > n) b = n;
+    int64_t span = b > a ? (b - a) : 0;
+    char *out = (char *)malloc((size_t)span + 1);
+    if (!out) {
+        fprintf(stderr, "Out of memory in py_str_slice\\n");
+        exit(1);
+    }
+    if (span > 0) {
+        memcpy(out, s + a, (size_t)span);
+    }
+    out[span] = '\\0';
+    return py_str_intern(out);
+}
+
+static inline const char *py_str_strip(const char *s) {
+    const char *start = s;
+    while (*start == ' ' || *start == '\\t' || *start == '\\n' || *start == '\\r') {
+        start++;
+    }
+    const char *end = s + strlen(s);
+    while (end > start && (end[-1] == ' ' || end[-1] == '\\t' || end[-1] == '\\n' || end[-1] == '\\r')) {
+        end--;
+    }
+    size_t span = (size_t)(end - start);
+    char *out = (char *)malloc(span + 1);
+    if (!out) {
+        fprintf(stderr, "Out of memory in py_str_strip\\n");
+        exit(1);
+    }
+    memcpy(out, start, span);
+    out[span] = '\\0';
+    return py_str_intern(out);
+}
+
+static inline bool py_str_startswith(const char *s, const char *prefix) {
+    size_t lp = strlen(prefix);
+    return strncmp(s, prefix, lp) == 0;
+}
+
+static inline bool py_str_endswith(const char *s, const char *suffix) {
+    size_t ls = strlen(s);
+    size_t lx = strlen(suffix);
+    if (lx > ls) return false;
+    return memcmp(s + (ls - lx), suffix, lx) == 0;
+}
+
+static inline int64_t py_str_find(const char *s, const char *sub) {
+    const char *pos = strstr(s, sub);
+    return pos ? (int64_t)(pos - s) : -1;
+}
+
+static inline const char *py_str_lower(const char *s) {
+    size_t n = strlen(s);
+    char *out = (char *)malloc(n + 1);
+    if (!out) exit(1);
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        out[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : (char)c;
+    }
+    out[n] = '\\0';
+    return py_str_intern(out);
+}
+
+static inline const char *py_str_upper(const char *s) {
+    size_t n = strlen(s);
+    char *out = (char *)malloc(n + 1);
+    if (!out) exit(1);
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        out[i] = (c >= 'a' && c <= 'z') ? (char)(c - 32) : (char)c;
+    }
+    out[n] = '\\0';
+    return py_str_intern(out);
+}
+
+static inline const char *py_str_replace(const char *s, const char *old_s, const char *new_s) {
+    size_t old_len = strlen(old_s);
+    if (old_len == 0) return py_strdup(s);
+    size_t new_len = strlen(new_s);
+    size_t count = 0;
+    const char *p = s;
+    while ((p = strstr(p, old_s)) != NULL) {
+        count++;
+        p += old_len;
+    }
+    size_t out_len = strlen(s) + count * (new_len - old_len);
+    char *out = (char *)malloc(out_len + 1);
+    if (!out) exit(1);
+    char *dst = out;
+    p = s;
+    const char *hit;
+    while ((hit = strstr(p, old_s)) != NULL) {
+        size_t chunk = (size_t)(hit - p);
+        memcpy(dst, p, chunk);
+        dst += chunk;
+        memcpy(dst, new_s, new_len);
+        dst += new_len;
+        p = hit + old_len;
+    }
+    strcpy(dst, p);
+    return py_str_intern(out);
+}
+""".strip()
+
+LIST_RUNTIME_C = """
+typedef struct {
+    int64_t *data;
+    size_t len;
+    size_t cap;
+} IntList;
+
+static inline IntList int_list_new(void) {
+    return (IntList){NULL, 0, 0};
+}
+
+static inline void int_list_append(IntList *list, int64_t val) {
+    if (list->len >= list->cap) {
+        size_t new_cap = list->cap == 0 ? 8 : list->cap * 2;
+        int64_t *tmp = (int64_t *)realloc(list->data, new_cap * sizeof(int64_t));
+        if (!tmp) {
+            fprintf(stderr, "Out of memory in IntList\\n");
+            exit(1);
+        }
+        list->data = tmp;
+        list->cap = new_cap;
+    }
+    list->data[list->len++] = val;
+}
+
+static inline IntList int_list_of(size_t count, ...) {
+    IntList out = int_list_new();
+    va_list args;
+    va_start(args, count);
+    for (size_t i = 0; i < count; i++) {
+        int_list_append(&out, va_arg(args, int64_t));
+    }
+    va_end(args);
+    return out;
+}
+
+static inline int64_t int_list_pop(IntList *list) {
+    if (list->len == 0) {
+        fprintf(stderr, "IndexError: pop from empty IntList\\n");
+        exit(1);
+    }
+    return list->data[--list->len];
+}
+
+static inline int64_t int_list_get(const IntList *list, int64_t idx) {
+    int64_t real_idx = idx < 0 ? (int64_t)list->len + idx : idx;
+    if (real_idx < 0 || (size_t)real_idx >= list->len) {
+        fprintf(stderr, "IndexError: IntList index %" PRId64 " out of range\\n", idx);
+        exit(1);
+    }
+    return list->data[real_idx];
+}
+
+static inline void int_list_set(IntList *list, int64_t idx, int64_t val) {
+    int64_t real_idx = idx < 0 ? (int64_t)list->len + idx : idx;
+    if (real_idx < 0 || (size_t)real_idx >= list->len) {
+        fprintf(stderr, "IndexError: IntList index %" PRId64 " out of range\\n", idx);
+        exit(1);
+    }
+    list->data[real_idx] = val;
+}
+
+static inline bool int_list_contains(const IntList *list, int64_t val) {
+    for (size_t i = 0; i < list->len; i++) {
+        if (list->data[i] == val) return true;
+    }
+    return false;
+}
+
+static inline void int_list_free(IntList *list) {
+    free(list->data);
+    list->data = NULL;
+    list->len = 0;
+    list->cap = 0;
+}
+
+typedef struct {
+    double *data;
+    size_t len;
+    size_t cap;
+} FloatList;
+
+static inline FloatList float_list_new(void) {
+    return (FloatList){NULL, 0, 0};
+}
+
+static inline void float_list_append(FloatList *list, double val) {
+    if (list->len >= list->cap) {
+        size_t new_cap = list->cap == 0 ? 8 : list->cap * 2;
+        double *tmp = (double *)realloc(list->data, new_cap * sizeof(double));
+        if (!tmp) {
+            fprintf(stderr, "Out of memory in FloatList\\n");
+            exit(1);
+        }
+        list->data = tmp;
+        list->cap = new_cap;
+    }
+    list->data[list->len++] = val;
+}
+
+static inline FloatList float_list_of(size_t count, ...) {
+    FloatList out = float_list_new();
+    va_list args;
+    va_start(args, count);
+    for (size_t i = 0; i < count; i++) {
+        float_list_append(&out, va_arg(args, double));
+    }
+    va_end(args);
+    return out;
+}
+
+static inline double float_list_pop(FloatList *list) {
+    if (list->len == 0) {
+        fprintf(stderr, "IndexError: pop from empty FloatList\\n");
+        exit(1);
+    }
+    return list->data[--list->len];
+}
+
+static inline double float_list_get(const FloatList *list, int64_t idx) {
+    int64_t real_idx = idx < 0 ? (int64_t)list->len + idx : idx;
+    if (real_idx < 0 || (size_t)real_idx >= list->len) {
+        fprintf(stderr, "IndexError: FloatList index %" PRId64 " out of range\\n", idx);
+        exit(1);
+    }
+    return list->data[real_idx];
+}
+
+static inline void float_list_set(FloatList *list, int64_t idx, double val) {
+    int64_t real_idx = idx < 0 ? (int64_t)list->len + idx : idx;
+    if (real_idx < 0 || (size_t)real_idx >= list->len) {
+        fprintf(stderr, "IndexError: FloatList index %" PRId64 " out of range\\n", idx);
+        exit(1);
+    }
+    list->data[real_idx] = val;
+}
+
+static inline bool float_list_contains(const FloatList *list, double val) {
+    for (size_t i = 0; i < list->len; i++) {
+        if (list->data[i] == val) return true;
+    }
+    return false;
+}
+
+static inline void float_list_free(FloatList *list) {
+    free(list->data);
+    list->data = NULL;
+    list->len = 0;
+    list->cap = 0;
+}
+""".strip()
+
+STRLIST_RUNTIME_C = """
+typedef struct {
+    const char **data;
+    size_t len;
+    size_t cap;
+} StrList;
+
+static inline StrList str_list_new(void) {
+    return (StrList){NULL, 0, 0};
+}
+
+static inline void str_list_append(StrList *list, const char *val) {
+    if (list->len >= list->cap) {
+        size_t new_cap = list->cap == 0 ? 8 : list->cap * 2;
+        const char **tmp = (const char **)realloc(list->data, new_cap * sizeof(const char *));
+        if (!tmp) {
+            fprintf(stderr, "Out of memory in StrList\\n");
+            exit(1);
+        }
+        list->data = tmp;
+        list->cap = new_cap;
+    }
+    list->data[list->len++] = val;
+}
+
+static inline StrList str_list_of(size_t count, ...) {
+    StrList out = str_list_new();
+    va_list args;
+    va_start(args, count);
+    for (size_t i = 0; i < count; i++) {
+        str_list_append(&out, va_arg(args, const char *));
+    }
+    va_end(args);
+    return out;
+}
+
+static inline const char *str_list_pop(StrList *list) {
+    if (list->len == 0) {
+        fprintf(stderr, "IndexError: pop from empty StrList\\n");
+        exit(1);
+    }
+    return list->data[--list->len];
+}
+
+static inline const char *str_list_get(const StrList *list, int64_t idx) {
+    int64_t real_idx = idx < 0 ? (int64_t)list->len + idx : idx;
+    if (real_idx < 0 || (size_t)real_idx >= list->len) {
+        fprintf(stderr, "IndexError: StrList index %" PRId64 " out of range\\n", idx);
+        exit(1);
+    }
+    return list->data[real_idx];
+}
+
+static inline void str_list_set(StrList *list, int64_t idx, const char *val) {
+    int64_t real_idx = idx < 0 ? (int64_t)list->len + idx : idx;
+    if (real_idx < 0 || (size_t)real_idx >= list->len) {
+        fprintf(stderr, "IndexError: StrList index %" PRId64 " out of range\\n", idx);
+        exit(1);
+    }
+    list->data[real_idx] = val;
+}
+
+static inline bool str_list_contains(const StrList *list, const char *val) {
+    for (size_t i = 0; i < list->len; i++) {
+        if (strcmp(list->data[i], val) == 0) return true;
+    }
+    return false;
+}
+
+static inline void str_list_free(StrList *list) {
+    free(list->data);
+    list->data = NULL;
+    list->len = 0;
+    list->cap = 0;
+}
+
+static inline StrList py_str_split(const char *s, const char *sep) {
+    StrList out = str_list_new();
+    size_t sep_len = strlen(sep);
+    if (sep_len == 0) {
+        str_list_append(&out, py_strdup(s));
+        return out;
+    }
+    const char *p = s;
+    const char *hit;
+    while ((hit = strstr(p, sep)) != NULL) {
+        size_t chunk = (size_t)(hit - p);
+        char *part = (char *)malloc(chunk + 1);
+        if (!part) exit(1);
+        memcpy(part, p, chunk);
+        part[chunk] = '\\0';
+        str_list_append(&out, py_str_intern(part));
+        p = hit + sep_len;
+    }
+    str_list_append(&out, py_strdup(p));
+    return out;
+}
+""".strip()
+
+DICT_RUNTIME_C = """
+typedef struct {
+    const char **keys;
+    int64_t *values;
+    size_t len;
+    size_t cap;
+} StrIntDict;
+
+static inline StrIntDict str_int_dict_new(void) {
+    return (StrIntDict){NULL, NULL, 0, 0};
+}
+
+static inline void str_int_dict_set(StrIntDict *d, const char *key, int64_t val) {
+    for (size_t i = 0; i < d->len; i++) {
+        if (strcmp(d->keys[i], key) == 0) {
+            d->values[i] = val;
+            return;
+        }
+    }
+    if (d->len >= d->cap) {
+        size_t new_cap = d->cap == 0 ? 8 : d->cap * 2;
+        const char **nk = (const char **)realloc(d->keys, new_cap * sizeof(const char *));
+        int64_t *nv = (int64_t *)realloc(d->values, new_cap * sizeof(int64_t));
+        if (!nk || !nv) {
+            fprintf(stderr, "Out of memory in StrIntDict\\n");
+            exit(1);
+        }
+        d->keys = nk;
+        d->values = nv;
+        d->cap = new_cap;
+    }
+    d->keys[d->len] = py_strdup(key);
+    d->values[d->len] = val;
+    d->len++;
+}
+
+static inline int64_t str_int_dict_get(const StrIntDict *d, const char *key) {
+    for (size_t i = 0; i < d->len; i++) {
+        if (strcmp(d->keys[i], key) == 0) return d->values[i];
+    }
+    fprintf(stderr, "KeyError: '%s' not found in dict[str, int]\\n", key);
+    exit(1);
+}
+
+static inline int64_t str_int_dict_get_default(const StrIntDict *d, const char *key, int64_t def) {
+    for (size_t i = 0; i < d->len; i++) {
+        if (strcmp(d->keys[i], key) == 0) return d->values[i];
+    }
+    return def;
+}
+
+static inline bool str_int_dict_contains(const StrIntDict *d, const char *key) {
+    for (size_t i = 0; i < d->len; i++) {
+        if (strcmp(d->keys[i], key) == 0) return true;
+    }
+    return false;
+}
+
+static inline void str_int_dict_free(StrIntDict *d) {
+    free(d->keys);
+    free(d->values);
+    d->keys = NULL;
+    d->values = NULL;
+    d->len = 0;
+    d->cap = 0;
+}
+
+typedef struct {
+    const char **keys;
+    const char **values;
+    size_t len;
+    size_t cap;
+} StrStrDict;
+
+static inline StrStrDict str_str_dict_new(void) {
+    return (StrStrDict){NULL, NULL, 0, 0};
+}
+
+static inline void str_str_dict_set(StrStrDict *d, const char *key, const char *val) {
+    for (size_t i = 0; i < d->len; i++) {
+        if (strcmp(d->keys[i], key) == 0) {
+            d->values[i] = py_strdup(val);
+            return;
+        }
+    }
+    if (d->len >= d->cap) {
+        size_t new_cap = d->cap == 0 ? 8 : d->cap * 2;
+        const char **nk = (const char **)realloc(d->keys, new_cap * sizeof(const char *));
+        const char **nv = (const char **)realloc(d->values, new_cap * sizeof(const char *));
+        if (!nk || !nv) {
+            fprintf(stderr, "Out of memory in StrStrDict\\n");
+            exit(1);
+        }
+        d->keys = nk;
+        d->values = nv;
+        d->cap = new_cap;
+    }
+    d->keys[d->len] = py_strdup(key);
+    d->values[d->len] = py_strdup(val);
+    d->len++;
+}
+
+static inline const char *str_str_dict_get(const StrStrDict *d, const char *key) {
+    for (size_t i = 0; i < d->len; i++) {
+        if (strcmp(d->keys[i], key) == 0) return d->values[i];
+    }
+    fprintf(stderr, "KeyError: '%s' not found in dict[str, str]\\n", key);
+    exit(1);
+}
+
+static inline const char *str_str_dict_get_default(const StrStrDict *d, const char *key, const char *def) {
+    for (size_t i = 0; i < d->len; i++) {
+        if (strcmp(d->keys[i], key) == 0) return d->values[i];
+    }
+    return def;
+}
+
+static inline bool str_str_dict_contains(const StrStrDict *d, const char *key) {
+    for (size_t i = 0; i < d->len; i++) {
+        if (strcmp(d->keys[i], key) == 0) return true;
+    }
+    return false;
+}
+
+static inline void str_str_dict_free(StrStrDict *d) {
+    free(d->keys);
+    free(d->values);
+    d->keys = NULL;
+    d->values = NULL;
+    d->len = 0;
+    d->cap = 0;
+}
+""".strip()
+
+SYS_ARGV_RUNTIME_C = """
+static StrList sys_argv = {NULL, 0, 0};
+
+static inline void py_init_argv(int argc, char **argv) {
+    sys_argv.data = (const char **)argv;
+    sys_argv.len = argc > 0 ? (size_t)argc : 0;
+    sys_argv.cap = sys_argv.len;
+}
+""".strip()
+
+FILE_RUNTIME_C = """
+static inline FILE *py_file_open(const char *path, const char *mode) {
+    FILE *fp = fopen(path, mode);
+    if (!fp) {
+        fprintf(stderr, "OSError: Cannot open file '%s' with mode '%s'\\n", path, mode);
+        exit(1);
+    }
+    return fp;
+}
+
+static inline const char *py_file_read(FILE *fp) {
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fprintf(stderr, "OSError: fseek failed during read()\\n");
+        exit(1);
+    }
+    long size = ftell(fp);
+    if (size < 0) {
+        fprintf(stderr, "OSError: ftell failed during read()\\n");
+        exit(1);
+    }
+    rewind(fp);
+
+    char *buf = (char *)malloc((size_t)size + 1);
+    if (!buf) {
+        fprintf(stderr, "Out of memory in py_file_read\\n");
+        exit(1);
+    }
+    size_t nread = fread(buf, 1, (size_t)size, fp);
+    buf[nread] = '\\0';
+    return py_str_intern(buf);
+}
+
+static inline const char *py_file_readline(FILE *fp) {
+    char stack_buf[4096];
+    if (!fgets(stack_buf, sizeof(stack_buf), fp)) {
+        return NULL;
+    }
+    return py_strdup(stack_buf);
+}
+
+static inline int64_t py_file_write(FILE *fp, const char *text) {
+    size_t len = strlen(text);
+    size_t written = fwrite(text, 1, len, fp);
+    if (written != len) {
+        fprintf(stderr, "OSError: Short write to file\\n");
+        exit(1);
+    }
+    return (int64_t)written;
+}
+
+static inline const char *py_input(const char *prompt) {
+    if (prompt && prompt[0] != '\\0') {
+        printf("%s", prompt);
+        fflush(stdout);
+    }
+    char stack_buf[4096];
+    if (!fgets(stack_buf, sizeof(stack_buf), stdin)) {
+        return "";
+    }
+    size_t n = strlen(stack_buf);
+    while (n > 0 && (stack_buf[n - 1] == '\\n' || stack_buf[n - 1] == '\\r')) {
+        stack_buf[--n] = '\\0';
+    }
+    return py_strdup(stack_buf);
+}
+""".strip()
+
+STDLIB_RUNTIME_C = """
+#include <time.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
+static inline bool py_path_exists(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0;
+}
+
+static inline bool py_path_isfile(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+static inline bool py_path_isdir(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static inline double py_time_now(void) {
+    return (double)time(NULL);
+}
+
+static inline void py_time_sleep(double seconds) {
+    if (seconds <= 0.0) return;
+#ifdef _WIN32
+    Sleep((DWORD)(seconds * 1000.0));
+#else
+    struct timespec ts;
+    ts.tv_sec = (time_t)seconds;
+    ts.tv_nsec = (long)((seconds - (double)ts.tv_sec) * 1e9);
+    nanosleep(&ts, NULL);
+#endif
+}
+
+static inline double py_random_float(void) {
+    return (double)rand() / ((double)RAND_MAX + 1.0);
+}
+
+static inline int64_t py_random_randint(int64_t a, int64_t b) {
+    return a + (int64_t)(rand() % (b - a + 1));
+}
+""".strip()
+
+FSTRING_HELPER_C = """
+static const char *py_format_str(const char *fmt, ...) {
+    static char bufs[8][2048];
+    static size_t slot = 0;
+    char *dst = bufs[slot];
+    slot = (slot + 1) % 8;
+
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(dst, 2048, fmt, args);
+    va_end(args);
+    return dst;
+}
+""".strip()
+
+
+class C17Transpiler(ast.NodeVisitor):
+    """AST visitor emitting portable, standalone C17 code."""
+
+    def __init__(self) -> None:
+        self.lines: List[str] = []
+        self.indent_level: int = 0
+        self.declared_vars: List[Dict[str, str]] = [{}]
+        self.owned_resources: List[List[Tuple[str, str]]] = [[]]
+        self.functions: Dict[str, str] = {}
+        self.tuple_structs: Dict[str, Tuple[str, ...]] = {}
+        self.uses_lists: bool = False
+        self.uses_strlists: bool = False
+        self.uses_dicts: bool = False
+        self.uses_argv: bool = False
+        self.uses_files: bool = False
+        self.uses_math: bool = False
+        self.uses_stdlib: bool = False
+        self.uses_fstr_helper: bool = False
+        self.tmp_counter: int = 0
+
+    def _next_tmp(self, prefix: str = "_tmp") -> str:
+        self.tmp_counter += 1
+        return f"{prefix}_{self.tmp_counter}"
+
+    def emit(self, text: str = "") -> None:
+        if text:
+            self.lines.append(f"{'    ' * self.indent_level}{text}")
+        else:
+            self.lines.append("")
+
+    @staticmethod
+    def _safe_c_func_name(name: str) -> str:
+        return "_py_main" if name == "main" else name
+
+    def _register_tuple_type(self, elem_types: Tuple[str, ...]) -> str:
+        sanitized = "_".join(
+            t.replace("const char *", "str").replace(" *", "_ptr").replace(" ", "_")
+            for t in elem_types
+        )
+        struct_name = f"Tuple_{sanitized}"
+        self.tuple_structs[struct_name] = elem_types
+        return struct_name
+
+    def _c_type(self, annotation: Optional[ast.expr]) -> str:
+        if annotation is None:
+            return "int64_t"
+        if isinstance(annotation, ast.Name) and annotation.id in SCALAR_TYPE_MAP:
+            return SCALAR_TYPE_MAP[annotation.id]
+        if isinstance(annotation, ast.Constant) and annotation.value is None:
+            return "void"
+        if isinstance(annotation, ast.Subscript) and isinstance(annotation.value, ast.Name):
+            container = annotation.value.id
+            if container in ("list", "List") and isinstance(annotation.slice, ast.Name):
+                inner = annotation.slice.id
+                if inner == "int":
+                    self.uses_lists = True
+                    return "IntList"
+                if inner == "float":
+                    self.uses_lists = True
+                    return "FloatList"
+                if inner == "str":
+                    self.uses_strlists = True
+                    return "StrList"
+            if container in ("dict", "Dict") and isinstance(annotation.slice, ast.Tuple):
+                elts = annotation.slice.elts
+                if len(elts) == 2 and all(isinstance(e, ast.Name) for e in elts):
+                    k_name = elts[0].id  # type: ignore[attr-defined]
+                    v_name = elts[1].id  # type: ignore[attr-defined]
+                    if k_name == "str" and v_name == "int":
+                        self.uses_dicts = True
+                        return "StrIntDict"
+                    if k_name == "str" and v_name == "str":
+                        self.uses_dicts = True
+                        return "StrStrDict"
+            if container in ("tuple", "Tuple") and isinstance(annotation.slice, ast.Tuple):
+                elem_types = tuple(self._c_type(e) for e in annotation.slice.elts)
+                return self._register_tuple_type(elem_types)
+        raise ValueError(f"Unsupported type annotation: {ast.dump(annotation)}")
+
+    def _is_declared(self, name: str) -> bool:
+        if name == "sys_argv":
+            return True
+        return any(name in scope for scope in self.declared_vars)
+
+    def _var_type(self, name: str) -> str:
+        if name == "sys_argv":
+            return "StrList"
+        for scope in reversed(self.declared_vars):
+            if name in scope:
+                return scope[name]
+        return "int64_t"
+
+    def _emit_cleanup(self, exclude_var: Optional[str] = None) -> None:
+        for name, rtype in reversed(self.owned_resources[-1]):
+            if name == exclude_var:
+                continue
+            if rtype == "IntList":
+                self.emit(f"int_list_free(&{name});")
+            elif rtype == "FloatList":
+                self.emit(f"float_list_free(&{name});")
+            elif rtype == "StrList":
+                self.emit(f"str_list_free(&{name});")
+            elif rtype == "StrIntDict":
+                self.emit(f"str_int_dict_free(&{name});")
+            elif rtype == "StrStrDict":
+                self.emit(f"str_str_dict_free(&{name});")
+            elif rtype == "FileHandle":
+                self.emit(f"if ({name}) {{ fclose({name}); {name} = NULL; }}")
+
+    @staticmethod
+    def _is_sys_argv(node: ast.expr) -> bool:
+        return (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "sys"
+            and node.attr == "argv"
+        )
+
+    def transpile(self, source: str) -> str:
+        tree = ast.parse(source)
+        body_lines: List[str] = []
+        self.lines = body_lines
+
+        top_level_stmts: List[ast.stmt] = []
+        for node in tree.body:
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                self.visit(node)
+            elif isinstance(node, ast.FunctionDef):
+                self.visit_FunctionDef(node)
+                self.emit()
+            elif isinstance(node, ast.If) and self._is_main_guard(node):
+                top_level_stmts.extend(node.body)
+            elif not (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)):
+                top_level_stmts.append(node)
+
+        if self.uses_argv:
+            self.emit("int main(int argc, char **argv) {")
+        else:
+            self.emit("int main(void) {")
+        self.indent_level += 1
+        if self.uses_argv:
+            self.emit("py_init_argv(argc, argv);")
+        self.declared_vars.append({})
+        self.owned_resources.append([])
+        for stmt in top_level_stmts:
+            self.visit(stmt)
+        self._emit_cleanup()
+        self.emit("py_str_pool_free();")
+        self.emit("return 0;")
+        self.owned_resources.pop()
+        self.declared_vars.pop()
+        self.indent_level -= 1
+        self.emit("}")
+
+        headers = [
+            "#ifndef __APPLE__",
+            "#define _POSIX_C_SOURCE 200809L",
+            "#endif",
+            "#include <inttypes.h>",
+            "#include <math.h>",
+            "#include <stdarg.h>",
+            "#include <stdbool.h>",
+            "#include <stdint.h>",
+            "#include <stdio.h>",
+            "#include <stdlib.h>",
+            "#include <string.h>",
+            "#include <sys/stat.h>",
+            "",
+            STR_RUNTIME_C,
+            "",
+        ]
+        if self.uses_lists:
+            headers.append(LIST_RUNTIME_C)
+            headers.append("")
+        if self.uses_strlists or self.uses_argv:
+            headers.append(STRLIST_RUNTIME_C)
+            headers.append("")
+        if self.uses_dicts:
+            headers.append(DICT_RUNTIME_C)
+            headers.append("")
+        if self.uses_argv:
+            headers.append(SYS_ARGV_RUNTIME_C)
+            headers.append("")
+        if self.uses_files:
+            headers.append(FILE_RUNTIME_C)
+            headers.append("")
+        if self.uses_stdlib:
+            headers.append(STDLIB_RUNTIME_C)
+            headers.append("")
+        if self.uses_fstr_helper:
+            headers.append(FSTRING_HELPER_C)
+            headers.append("")
+
+        for sname, etypes in self.tuple_structs.items():
+            fields = "\n".join(f"    {et} item_{idx};" for idx, et in enumerate(etypes))
+            headers.append(f"typedef struct {{\n{fields}\n}} {sname};\n")
+
+        return "\n".join(headers + body_lines) + "\n"
+
+    @staticmethod
+    def _is_main_guard(node: ast.If) -> bool:
+        return (
+            isinstance(node.test, ast.Compare)
+            and isinstance(node.test.left, ast.Name)
+            and node.test.left.id == "__name__"
+            and len(node.test.comparators) == 1
+            and isinstance(node.test.comparators[0], ast.Constant)
+            and node.test.comparators[0].value == "__main__"
+        )
+
+    def visit_Import(self, node: ast.Import) -> None:
+        for alias in node.names:
+            if alias.name == "sys":
+                self.uses_argv = True
+            elif alias.name == "math":
+                self.uses_math = True
+            elif alias.name in ("os", "os.path", "time", "random"):
+                self.uses_stdlib = True
+            elif alias.name not in ("typing", "__future__"):
+                raise ValueError(f"Unsupported import: {alias.name}")
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        if node.module in ("typing", "__future__"):
+            return
+        if node.module == "sys":
+            self.uses_argv = True
+            return
+        if node.module == "math":
+            self.uses_math = True
+            return
+        if node.module in ("os", "os.path", "time", "random"):
+            self.uses_stdlib = True
+            return
+        raise ValueError(f"Unsupported from-import: {node.module}")
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        ret_type = self._c_type(node.returns)
+        c_name = self._safe_c_func_name(node.name)
+        self.functions[node.name] = ret_type
+
+        params: List[str] = []
+        scope: Dict[str, str] = {}
+        for arg in node.args.args:
+            ctype = self._c_type(arg.annotation)
+            params.append(f"{ctype} {arg.arg}")
+            scope[arg.arg] = ctype
+
+        param_str = ", ".join(params) if params else "void"
+        self.emit(f"static {ret_type} {c_name}({param_str}) {{")
+        self.indent_level += 1
+        self.declared_vars.append(scope)
+        self.owned_resources.append([])
+
+        for stmt in node.body:
+            if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+                continue
+            self.visit(stmt)
+
+        if ret_type == "void":
+            self._emit_cleanup()
+
+        self.owned_resources.pop()
+        self.declared_vars.pop()
+        self.indent_level -= 1
+        self.emit("}")
+
+    def _emit_list_init(self, name: str, ctype: str, value: Optional[ast.expr]) -> None:
+        if ctype == "StrList":
+            self.uses_strlists = True
+            ctor, append_fn = "str_list_new()", "str_list_append"
+        elif ctype == "FloatList":
+            self.uses_lists = True
+            ctor, append_fn = "float_list_new()", "float_list_append"
+        else:
+            self.uses_lists = True
+            ctor, append_fn = "int_list_new()", "int_list_append"
+
+        self.declared_vars[-1][name] = ctype
+        self.owned_resources[-1].append((name, ctype))
+
+        if value is None:
+            self.emit(f"{ctype} {name} = {ctor};")
+        elif isinstance(value, ast.List):
+            self.emit(f"{ctype} {name} = {ctor};")
+            for elt in value.elts:
+                self.emit(f"{append_fn}(&{name}, {self._expr(elt)});")
+        else:
+            self.emit(f"{ctype} {name} = {self._expr(value)};")
+
+    def _emit_dict_init(self, name: str, ctype: str, value: Optional[ast.expr]) -> None:
+        self.uses_dicts = True
+        self.declared_vars[-1][name] = ctype
+        self.owned_resources[-1].append((name, ctype))
+
+        ctor = "str_int_dict_new()" if ctype == "StrIntDict" else "str_str_dict_new()"
+        set_fn = "str_int_dict_set" if ctype == "StrIntDict" else "str_str_dict_set"
+
+        self.emit(f"{ctype} {name} = {ctor};")
+        if isinstance(value, ast.Dict):
+            for k, v in zip(value.keys, value.values):
+                if k is None:
+                    raise ValueError("Dictionary unpacking (**d) is not supported.")
+                self.emit(f"{set_fn}(&{name}, {self._expr(k)}, {self._expr(v)});")
+
+    def _is_file_open_call(self, node: Optional[ast.expr]) -> bool:
+        return (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "open"
+        )
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        if not isinstance(node.target, ast.Name):
+            raise ValueError("Only simple variable names are supported.")
+        name = node.target.id
+        ctype = self._c_type(node.annotation)
+
+        if ctype in ("IntList", "FloatList", "StrList"):
+            self._emit_list_init(name, ctype, node.value)
+            return
+
+        if ctype in ("StrIntDict", "StrStrDict"):
+            self._emit_dict_init(name, ctype, node.value)
+            return
+
+        self.declared_vars[-1][name] = ctype
+        if node.value is not None:
+            val = self._expr(node.value)
+            self.emit(f"{ctype} {name} = {val};")
+        else:
+            self.emit(f"{ctype} {name};")
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        if len(node.targets) != 1:
+            raise ValueError("Only single-target assignments are supported.")
+        target = node.targets[0]
+
+        if isinstance(target, ast.Tuple):
+            tmp_var = self._next_tmp("_tup")
+            tup_type = self._infer_type(node.value)
+            if tup_type not in self.tuple_structs:
+                raise ValueError(f"Cannot unpack non-tuple expression of type {tup_type}")
+            elem_types = self.tuple_structs[tup_type]
+            if len(target.elts) != len(elem_types):
+                raise ValueError("Tuple unpacking length mismatch.")
+            self.emit(f"{tup_type} {tmp_var} = {self._expr(node.value)};")
+            for idx, (elt, etype) in enumerate(zip(target.elts, elem_types)):
+                if not isinstance(elt, ast.Name):
+                    raise ValueError("Only variable targets are supported in tuple unpacking.")
+                if self._is_declared(elt.id):
+                    self.emit(f"{elt.id} = {tmp_var}.item_{idx};")
+                else:
+                    self.declared_vars[-1][elt.id] = etype
+                    self.emit(f"{etype} {elt.id} = {tmp_var}.item_{idx};")
+            return
+
+        if isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
+            obj_name = target.value.id
+            obj_type = self._var_type(obj_name)
+            idx_expr = self._expr(target.slice)
+            val_expr = self._expr(node.value)
+            if obj_type == "IntList":
+                self.emit(f"int_list_set(&{obj_name}, {idx_expr}, {val_expr});")
+                return
+            if obj_type == "FloatList":
+                self.emit(f"float_list_set(&{obj_name}, {idx_expr}, {val_expr});")
+                return
+            if obj_type == "StrList":
+                self.emit(f"str_list_set(&{obj_name}, {idx_expr}, {val_expr});")
+                return
+            if obj_type == "StrIntDict":
+                self.emit(f"str_int_dict_set(&{obj_name}, {idx_expr}, {val_expr});")
+                return
+            if obj_type == "StrStrDict":
+                self.emit(f"str_str_dict_set(&{obj_name}, {idx_expr}, {val_expr});")
+                return
+            raise ValueError(f"Unsupported subscript assignment on {obj_name}")
+
+        if not isinstance(target, ast.Name):
+            raise ValueError("Only variable, tuple, or subscript assignments are supported.")
+
+        name = target.id
+        if not self._is_declared(name) and isinstance(node.value, ast.List):
+            inferred_list = self._infer_type(node.value)
+            self._emit_list_init(name, inferred_list, node.value)
+            return
+
+        if not self._is_declared(name) and isinstance(node.value, ast.Dict):
+            inferred_dict = self._infer_type(node.value)
+            self._emit_dict_init(name, inferred_dict, node.value)
+            return
+
+        if self._is_file_open_call(node.value):
+            self.uses_files = True
+            self.declared_vars[-1][name] = "FILE *"
+            self.owned_resources[-1].append((name, "FileHandle"))
+            self.emit(f"FILE *{name} = {self._expr(node.value)};")
+            return
+
+        val = self._expr(node.value)
+        if self._is_declared(name):
+            self.emit(f"{name} = {val};")
+        else:
+            ctype = self._infer_type(node.value)
+            if ctype == "StrList":
+                self.uses_strlists = True
+                self.owned_resources[-1].append((name, "StrList"))
+            elif ctype in ("IntList", "FloatList"):
+                self.uses_lists = True
+                self.owned_resources[-1].append((name, ctype))
+            self.declared_vars[-1][name] = ctype
+            self.emit(f"{ctype} {name} = {val};")
+
+    def visit_With(self, node: ast.With) -> None:
+        if len(node.items) != 1:
+            raise ValueError("Only single-item 'with open(...) as f:' statements are supported.")
+        item = node.items[0]
+        if not self._is_file_open_call(item.context_expr) or not isinstance(item.optional_vars, ast.Name):
+            raise ValueError("Only 'with open(path, mode) as f:' is supported.")
+
+        self.uses_files = True
+        fp_name = item.optional_vars.id
+        open_expr = self._expr(item.context_expr)
+
+        self.emit("{")
+        self.indent_level += 1
+        self.declared_vars.append({fp_name: "FILE *"})
+        self.owned_resources.append([(fp_name, "FileHandle")])
+        self.emit(f"FILE *{fp_name} = {open_expr};")
+
+        for stmt in node.body:
+            self.visit(stmt)
+
+        self._emit_cleanup()
+        self.owned_resources.pop()
+        self.declared_vars.pop()
+        self.indent_level -= 1
+        self.emit("}")
+
+    def visit_AugAssign(self, node: ast.AugAssign) -> None:
+        op = self._binop_symbol(node.op)
+        val = self._expr(node.value)
+        if isinstance(node.target, ast.Subscript) and isinstance(node.target.value, ast.Name):
+            obj_name = node.target.value.id
+            obj_type = self._var_type(obj_name)
+            idx_expr = self._expr(node.target.slice)
+            if obj_type == "IntList":
+                self.emit(
+                    f"int_list_set(&{obj_name}, {idx_expr}, "
+                    f"int_list_get(&{obj_name}, {idx_expr}) {op} ({val}));"
+                )
+                return
+            if obj_type == "FloatList":
+                self.emit(
+                    f"float_list_set(&{obj_name}, {idx_expr}, "
+                    f"float_list_get(&{obj_name}, {idx_expr}) {op} ({val}));"
+                )
+                return
+            if obj_type == "StrIntDict":
+                self.emit(
+                    f"str_int_dict_set(&{obj_name}, {idx_expr}, "
+                    f"str_int_dict_get(&{obj_name}, {idx_expr}) {op} ({val}));"
+                )
+                return
+        if not isinstance(node.target, ast.Name):
+            raise ValueError("Only simple augmented assignments are supported.")
+        if self._var_type(node.target.id) == "const char *" and isinstance(node.op, ast.Add):
+            self.emit(f"{node.target.id} = py_str_concat({node.target.id}, {val});")
+            return
+        self.emit(f"{node.target.id} {op}= {val};")
+
+    def visit_Return(self, node: ast.Return) -> None:
+        if node.value is None:
+            self._emit_cleanup()
+            self.emit("return;")
+            return
+
+        ret_var = node.value.id if isinstance(node.value, ast.Name) else None
+        val_expr = self._expr(node.value)
+        if self.owned_resources[-1]:
+            if ret_var is not None:
+                self._emit_cleanup(exclude_var=ret_var)
+                self.emit(f"return {val_expr};")
+            else:
+                tmp = self._next_tmp("_ret")
+                ret_ctype = self._infer_type(node.value)
+                self.emit(f"{ret_ctype} {tmp} = {val_expr};")
+                self._emit_cleanup()
+                self.emit(f"return {tmp};")
+        else:
+            self.emit(f"return {val_expr};")
+
+    def visit_If(self, node: ast.If) -> None:
+        cond = self._expr(node.test)
+        self.emit(f"if ({cond}) {{")
+        self.indent_level += 1
+        for stmt in node.body:
+            self.visit(stmt)
+        self.indent_level -= 1
+        if node.orelse:
+            self.emit("} else {")
+            self.indent_level += 1
+            for stmt in node.orelse:
+                self.visit(stmt)
+            self.indent_level -= 1
+        self.emit("}")
+
+    def visit_While(self, node: ast.While) -> None:
+        cond = self._expr(node.test)
+        self.emit(f"while ({cond}) {{")
+        self.indent_level += 1
+        for stmt in node.body:
+            self.visit(stmt)
+        self.indent_level -= 1
+        self.emit("}")
+
+    def visit_For(self, node: ast.For) -> None:
+        if not isinstance(node.target, ast.Name):
+            raise ValueError("Only simple loop variables are supported.")
+        var = node.target.id
+
+        if (
+            isinstance(node.iter, ast.Call)
+            and isinstance(node.iter.func, ast.Name)
+            and node.iter.func.id == "range"
+        ):
+            args = [self._expr(a) for a in node.iter.args]
+            if len(args) == 1:
+                start, stop, step = "0", args[0], "1"
+            elif len(args) == 2:
+                start, stop, step = args[0], args[1], "1"
+            elif len(args) == 3:
+                start, stop, step = args[0], args[1], args[2]
+            else:
+                raise ValueError("Invalid range() arguments.")
+
+            self.declared_vars[-1][var] = "int64_t"
+            self.emit(f"for (int64_t {var} = {start}; {var} < {stop}; {var} += {step}) {{")
+            self.indent_level += 1
+            for stmt in node.body:
+                self.visit(stmt)
+            self.indent_level -= 1
+            self.emit("}")
+            return
+
+        if self._is_sys_argv(node.iter):
+            self.uses_argv = True
+            idx_var = self._next_tmp("_idx")
+            self.declared_vars[-1][var] = "const char *"
+            self.emit(f"for (size_t {idx_var} = 0; {idx_var} < sys_argv.len; {idx_var}++) {{")
+            self.indent_level += 1
+            self.emit(f"const char *{var} = sys_argv.data[{idx_var}];")
+            for stmt in node.body:
+                self.visit(stmt)
+            self.indent_level -= 1
+            self.emit("}")
+            return
+
+        if isinstance(node.iter, ast.Name):
+            obj_name = node.iter.id
+            obj_type = self._var_type(obj_name)
+
+            if obj_type == "FILE *":
+                self.uses_files = True
+                self.declared_vars[-1][var] = "const char *"
+                self.emit(f"for (const char *{var} = py_file_readline({obj_name}); {var} != NULL; {var} = py_file_readline({obj_name})) {{")
+                self.indent_level += 1
+                for stmt in node.body:
+                    self.visit(stmt)
+                self.indent_level -= 1
+                self.emit("}")
+                return
+
+            if obj_type in ("IntList", "FloatList", "StrList"):
+                elem_type = (
+                    "int64_t"
+                    if obj_type == "IntList"
+                    else ("double" if obj_type == "FloatList" else "const char *")
+                )
+                idx_var = self._next_tmp("_idx")
+                self.declared_vars[-1][var] = elem_type
+                self.emit(f"for (size_t {idx_var} = 0; {idx_var} < {obj_name}.len; {idx_var}++) {{")
+                self.indent_level += 1
+                self.emit(f"{elem_type} {var} = {obj_name}.data[{idx_var}];")
+                for stmt in node.body:
+                    self.visit(stmt)
+                self.indent_level -= 1
+                self.emit("}")
+                return
+
+            if obj_type in ("StrIntDict", "StrStrDict"):
+                idx_var = self._next_tmp("_idx")
+                self.declared_vars[-1][var] = "const char *"
+                self.emit(f"for (size_t {idx_var} = 0; {idx_var} < {obj_name}.len; {idx_var}++) {{")
+                self.indent_level += 1
+                self.emit(f"const char *{var} = {obj_name}.keys[{idx_var}];")
+                for stmt in node.body:
+                    self.visit(stmt)
+                self.indent_level -= 1
+                self.emit("}")
+                return
+
+        raise ValueError("Unsupported 'for' loop iterable.")
+
+    def visit_Break(self, node: ast.Break) -> None:
+        self.emit("break;")
+
+    def visit_Continue(self, node: ast.Continue) -> None:
+        self.emit("continue;")
+
+    def visit_Expr(self, node: ast.Expr) -> None:
+        if isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name):
+            if node.value.func.id == "print":
+                self._emit_print(node.value)
+                return
+        self.emit(f"{self._expr(node.value)};")
+
+    def _compile_fstring(self, node: ast.JoinedStr) -> Tuple[str, List[str]]:
+        fmt_chunks: List[str] = []
+        c_args: List[str] = []
+
+        for part in node.values:
+            if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                escaped = (
+                    part.value.replace("\\", "\\\\")
+                    .replace('"', '\\"')
+                    .replace("\n", "\\n")
+                    .replace("%", "%%")
+                )
+                fmt_chunks.append(escaped)
+            elif isinstance(part, ast.FormattedValue):
+                expr_str = self._expr(part.value)
+                inferred = self._infer_type(part.value)
+                spec = ""
+                if isinstance(part.format_spec, ast.JoinedStr):
+                    spec = "".join(
+                        v.value
+                        for v in part.format_spec.values
+                        if isinstance(v, ast.Constant) and isinstance(v.value, str)
+                    )
+
+                if spec:
+                    if spec.endswith(("f", "F", "e", "E", "g", "G")):
+                        fmt_chunks.append(f"%{spec}")
+                        c_args.append(f"(double)({expr_str})")
+                    elif spec.endswith(("d", "i", "x", "X", "o")):
+                        prefix, conv = spec[:-1], spec[-1]
+                        fmt_chunks.append(
+                            f"%{prefix}\" PRId64 \"" if conv in ("d", "i") else f"%{prefix}\" PRIx64 \""
+                        )
+                        c_args.append(f"(int64_t)({expr_str})")
+                    else:
+                        fmt_chunks.append(f"%{spec}")
+                        c_args.append(expr_str)
+                elif inferred == "double":
+                    fmt_chunks.append("%g")
+                    c_args.append(expr_str)
+                elif inferred == "const char *":
+                    fmt_chunks.append("%s")
+                    c_args.append(expr_str)
+                elif inferred == "bool":
+                    fmt_chunks.append("%s")
+                    c_args.append(f'({expr_str} ? "True" : "False")')
+                else:
+                    fmt_chunks.append("%\" PRId64 \"")
+                    c_args.append(f"(int64_t)({expr_str})")
+            else:
+                raise ValueError(f"Unsupported f-string element: {ast.dump(part)}")
+
+        return "".join(fmt_chunks), c_args
+
+    def _emit_print(self, call: ast.Call) -> None:
+        if not call.args:
+            self.emit('printf("\\n");')
+            return
+
+        if len(call.args) == 1 and isinstance(call.args[0], ast.JoinedStr):
+            fmt, c_args = self._compile_fstring(call.args[0])
+            if c_args:
+                self.emit(f'printf("{fmt}\\n", {", ".join(c_args)});')
+            else:
+                self.emit(f'printf("{fmt}\\n");')
+            return
+
+        fmt_parts: List[str] = []
+        c_args: List[str] = []
+        for arg in call.args:
+            if isinstance(arg, ast.JoinedStr):
+                sub_fmt, sub_args = self._compile_fstring(arg)
+                fmt_parts.append(sub_fmt)
+                c_args.extend(sub_args)
+                continue
+
+            inferred = self._infer_type(arg)
+            expr_str = self._expr(arg)
+            if inferred == "double":
+                fmt_parts.append("%g")
+                c_args.append(expr_str)
+            elif inferred == "const char *":
+                fmt_parts.append("%s")
+                c_args.append(expr_str)
+            elif inferred == "bool":
+                fmt_parts.append("%s")
+                c_args.append(f'({expr_str} ? "True" : "False")')
+            else:
+                fmt_parts.append("%\" PRId64 \"")
+                c_args.append(f"(int64_t)({expr_str})")
+
+        fmt = " ".join(fmt_parts) + "\\n"
+        if c_args:
+            self.emit(f'printf("{fmt}", {", ".join(c_args)});')
+        else:
+            self.emit(f'printf("{fmt}");')
+
+    def _infer_type(self, node: ast.expr) -> str:
+        if isinstance(node, ast.JoinedStr):
+            return "const char *"
+        if self._is_sys_argv(node):
+            return "StrList"
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, bool):
+                return "bool"
+            if isinstance(node.value, int):
+                return "int64_t"
+            if isinstance(node.value, float):
+                return "double"
+            if isinstance(node.value, str):
+                return "const char *"
+        if isinstance(node, ast.List):
+            if any(self._infer_type(e) == "const char *" for e in node.elts):
+                return "StrList"
+            if any(self._infer_type(e) == "double" for e in node.elts):
+                return "FloatList"
+            return "IntList"
+        if isinstance(node, ast.Dict):
+            if node.values and self._infer_type(node.values[0]) == "const char *":
+                return "StrStrDict"
+            return "StrIntDict"
+        if isinstance(node, ast.Tuple):
+            elem_types = tuple(self._infer_type(e) for e in node.elts)
+            return self._register_tuple_type(elem_types)
+        if isinstance(node, ast.Name):
+            return self._var_type(node.id)
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            if node.value.id == "math" and node.attr in ("pi", "e"):
+                return "double"
+        if isinstance(node, ast.Subscript):
+            if self._is_sys_argv(node.value):
+                return "const char *"
+            if isinstance(node.value, ast.Name):
+                ltype = self._var_type(node.value.id)
+                if ltype == "IntList":
+                    return "int64_t"
+                if ltype == "FloatList":
+                    return "double"
+                if ltype in ("StrList", "StrStrDict"):
+                    return "const char *"
+                if ltype == "StrIntDict":
+                    return "int64_t"
+                if ltype == "const char *" and isinstance(node.slice, ast.Slice):
+                    return "const char *"
+        if isinstance(node, ast.Compare):
+            return "bool"
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name):
+                if node.func.id in ("len", "int"):
+                    return "int64_t"
+                if node.func.id == "float":
+                    return "double"
+                if node.func.id in ("str", "input"):
+                    return "const char *"
+                if node.func.id == "open":
+                    return "FILE *"
+                return self.functions.get(node.func.id, "int64_t")
+            if isinstance(node.func, ast.Attribute):
+                attr = node.func.attr
+                if isinstance(node.func.value, ast.Name):
+                    mod = node.func.value.id
+                    if mod == "math":
+                        return "double"
+                    if mod == "time" and attr == "time":
+                        return "double"
+                    if mod == "random":
+                        return "double" if attr == "random" else "int64_t"
+                if (
+                    isinstance(node.func.value, ast.Attribute)
+                    and isinstance(node.func.value.value, ast.Name)
+                    and node.func.value.value.id == "os"
+                    and node.func.value.attr == "path"
+                ):
+                    return "bool"
+
+                recv_type = self._infer_type(node.func.value)
+                if recv_type == "FILE *" and attr == "read":
+                    return "const char *"
+                if recv_type == "const char *":
+                    if attr in ("strip", "lower", "upper", "replace"):
+                        return "const char *"
+                    if attr in ("startswith", "endswith"):
+                        return "bool"
+                    if attr == "find":
+                        return "int64_t"
+                    if attr == "split":
+                        return "StrList"
+                if recv_type == "StrIntDict" and attr == "get":
+                    return "int64_t"
+                if recv_type == "StrStrDict" and attr == "get":
+                    return "const char *"
+                if attr == "pop":
+                    if recv_type == "FloatList":
+                        return "double"
+                    if recv_type == "StrList":
+                        return "const char *"
+                    return "int64_t"
+        if isinstance(node, ast.BinOp):
+            if isinstance(node.op, ast.Add) and (
+                self._infer_type(node.left) == "const char *"
+                or self._infer_type(node.right) == "const char *"
+            ):
+                return "const char *"
+            if isinstance(node.op, ast.Div):
+                return "double"
+            if self._infer_type(node.left) == "double" or self._infer_type(node.right) == "double":
+                return "double"
+        return "int64_t"
+
+    def _expr(self, node: ast.expr) -> str:
+        if isinstance(node, ast.JoinedStr):
+            self.uses_fstr_helper = True
+            fmt, c_args = self._compile_fstring(node)
+            if c_args:
+                return f'py_format_str("{fmt}", {", ".join(c_args)})'
+            return f'"{fmt}"'
+        if self._is_sys_argv(node):
+            self.uses_argv = True
+            return "sys_argv"
+        if isinstance(node, ast.List):
+            ltype = self._infer_type(node)
+            n = len(node.elts)
+            if ltype == "StrList":
+                self.uses_strlists = True
+                if n == 0:
+                    return "str_list_new()"
+                args = ", ".join(self._expr(e) for e in node.elts)
+                return f"str_list_of({n}ULL, {args})"
+            if ltype == "FloatList":
+                self.uses_lists = True
+                if n == 0:
+                    return "float_list_new()"
+                args = ", ".join(f"(double)({self._expr(e)})" for e in node.elts)
+                return f"float_list_of({n}ULL, {args})"
+            self.uses_lists = True
+            if n == 0:
+                return "int_list_new()"
+            args = ", ".join(f"(int64_t)({self._expr(e)})" for e in node.elts)
+            return f"int_list_of({n}ULL, {args})"
+        if isinstance(node, ast.Tuple):
+            elem_types = tuple(self._infer_type(e) for e in node.elts)
+            sname = self._register_tuple_type(elem_types)
+            vals = ", ".join(self._expr(e) for e in node.elts)
+            return f"({sname}){{{vals}}}"
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, bool):
+                return "true" if node.value else "false"
+            if isinstance(node.value, int):
+                return f"{node.value}LL"
+            if isinstance(node.value, float):
+                return repr(node.value)
+            if isinstance(node.value, str):
+                escaped = node.value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+                return f'"{escaped}"'
+        if isinstance(node, ast.Name):
+            return node.id
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            if node.value.id == "math":
+                self.uses_math = True
+                if node.attr == "pi":
+                    return "3.14159265358979323846"
+                if node.attr == "e":
+                    return "2.71828182845904523536"
+        if isinstance(node, ast.Subscript):
+            if self._is_sys_argv(node.value):
+                self.uses_argv = True
+                return f"str_list_get(&sys_argv, {self._expr(node.slice)})"
+            if isinstance(node.value, ast.Name):
+                obj_name = node.value.id
+                obj_type = self._var_type(obj_name)
+                if obj_type == "const char *" and isinstance(node.slice, ast.Slice):
+                    has_lo = "true" if node.slice.lower is not None else "false"
+                    lo_val = self._expr(node.slice.lower) if node.slice.lower is not None else "0"
+                    has_hi = "true" if node.slice.upper is not None else "false"
+                    hi_val = self._expr(node.slice.upper) if node.slice.upper is not None else "0"
+                    return f"py_str_slice({obj_name}, {lo_val}, {has_lo}, {hi_val}, {has_hi})"
+                idx_expr = self._expr(node.slice)
+                if obj_type == "IntList":
+                    return f"int_list_get(&{obj_name}, {idx_expr})"
+                if obj_type == "FloatList":
+                    return f"float_list_get(&{obj_name}, {idx_expr})"
+                if obj_type == "StrList":
+                    return f"str_list_get(&{obj_name}, {idx_expr})"
+                if obj_type == "StrIntDict":
+                    return f"str_int_dict_get(&{obj_name}, {idx_expr})"
+                if obj_type == "StrStrDict":
+                    return f"str_str_dict_get(&{obj_name}, {idx_expr})"
+        if isinstance(node, ast.UnaryOp):
+            operand = self._expr(node.operand)
+            if isinstance(node.op, ast.USub):
+                return f"(-{operand})"
+            if isinstance(node.op, ast.Not):
+                return f"(!{operand})"
+        if isinstance(node, ast.BinOp):
+            left_t = self._infer_type(node.left)
+            right_t = self._infer_type(node.right)
+            left = self._expr(node.left)
+            right = self._expr(node.right)
+            if isinstance(node.op, ast.Add) and (left_t == "const char *" or right_t == "const char *"):
+                return f"py_str_concat({left}, {right})"
+            if isinstance(node.op, ast.Div):
+                return f"((double)({left}) / (double)({right}))"
+            if isinstance(node.op, ast.FloorDiv):
+                return f"({left} / {right})"
+            if isinstance(node.op, ast.Pow):
+                self.uses_math = True
+                return f"pow((double)({left}), (double)({right}))"
+            return f"({left} {self._binop_symbol(node.op)} {right})"
+        if isinstance(node, ast.BoolOp):
+            op = " && " if isinstance(node.op, ast.And) else " || "
+            return "(" + op.join(self._expr(v) for v in node.values) + ")"
+        if isinstance(node, ast.Compare):
+            parts: List[str] = []
+            left_node = node.left
+            left = self._expr(left_node)
+            for op, comp in zip(node.ops, node.comparators):
+                right = self._expr(comp)
+                left_t = self._infer_type(left_node)
+                right_t = self._infer_type(comp)
+
+                if isinstance(op, (ast.Eq, ast.NotEq)) and (
+                    left_t == "const char *" or right_t == "const char *"
+                ):
+                    cmp_op = "==" if isinstance(op, ast.Eq) else "!="
+                    parts.append(f"(strcmp({left}, {right}) {cmp_op} 0)")
+                elif isinstance(op, (ast.In, ast.NotIn)):
+                    neg = "!" if isinstance(op, ast.NotIn) else ""
+                    if right_t == "const char *":
+                        parts.append(f"{neg}(strstr({right}, {left}) != NULL)")
+                    elif right_t == "IntList":
+                        parts.append(f"{neg}int_list_contains(&{right}, {left})")
+                    elif right_t == "FloatList":
+                        parts.append(f"{neg}float_list_contains(&{right}, {left})")
+                    elif right_t == "StrList":
+                        parts.append(f"{neg}str_list_contains(&{right}, {left})")
+                    elif right_t == "StrIntDict":
+                        parts.append(f"{neg}str_int_dict_contains(&{right}, {left})")
+                    elif right_t == "StrStrDict":
+                        parts.append(f"{neg}str_str_dict_contains(&{right}, {left})")
+                    else:
+                        raise ValueError(f"Unsupported 'in' target type: {right_t}")
+                else:
+                    parts.append(f"({left} {self._cmp_symbol(op)} {right})")
+                left_node = comp
+                left = right
+            return " && ".join(parts)
+        if isinstance(node, ast.Call):
+            if (
+                isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Attribute)
+                and isinstance(node.func.value.value, ast.Name)
+                and node.func.value.value.id == "os"
+                and node.func.value.attr == "path"
+            ):
+                self.uses_stdlib = True
+                fn = node.func.attr
+                if fn in ("exists", "isfile", "isdir") and len(node.args) == 1:
+                    return f"py_path_{fn}({self._expr(node.args[0])})"
+
+            if isinstance(node.func, ast.Attribute):
+                method = node.func.attr
+                if isinstance(node.func.value, ast.Name):
+                    obj = node.func.value.id
+                    if obj == "sys" and method == "exit":
+                        code_expr = self._expr(node.args[0]) if node.args else "0"
+                        return f"exit((int)({code_expr}))"
+
+                    if obj == "math":
+                        self.uses_math = True
+                        math_unary = {"sqrt", "sin", "cos", "tan", "log", "exp", "floor", "ceil", "fabs"}
+                        if method in math_unary and len(node.args) == 1:
+                            return f"{method}((double)({self._expr(node.args[0])}))"
+                        if method == "pow" and len(node.args) == 2:
+                            return f"pow((double)({self._expr(node.args[0])}), (double)({self._expr(node.args[1])}))"
+
+                    if obj == "time":
+                        self.uses_stdlib = True
+                        if method == "time" and len(node.args) == 0:
+                            return "py_time_now()"
+                        if method == "sleep" and len(node.args) == 1:
+                            return f"py_time_sleep((double)({self._expr(node.args[0])}))"
+
+                    if obj == "random":
+                        self.uses_stdlib = True
+                        if method == "seed" and len(node.args) == 1:
+                            return f"srand((unsigned int)({self._expr(node.args[0])}))"
+                        if method == "random" and len(node.args) == 0:
+                            return "py_random_float()"
+                        if method == "randint" and len(node.args) == 2:
+                            return f"py_random_randint({self._expr(node.args[0])}, {self._expr(node.args[1])})"
+
+                    obj_type = self._var_type(obj)
+                    if obj_type in ("IntList", "FloatList", "StrList"):
+                        prefix = (
+                            "int_list"
+                            if obj_type == "IntList"
+                            else ("float_list" if obj_type == "FloatList" else "str_list")
+                        )
+                        if method == "append" and len(node.args) == 1:
+                            return f"{prefix}_append(&{obj}, {self._expr(node.args[0])})"
+                        if method == "pop" and len(node.args) == 0:
+                            return f"{prefix}_pop(&{obj})"
+
+                    if obj_type in ("StrIntDict", "StrStrDict"):
+                        prefix = "str_int_dict" if obj_type == "StrIntDict" else "str_str_dict"
+                        if method == "get" and len(node.args) == 2:
+                            return f"{prefix}_get_default(&{obj}, {self._expr(node.args[0])}, {self._expr(node.args[1])})"
+
+                    if obj_type == "FILE *":
+                        self.uses_files = True
+                        if method == "read" and len(node.args) == 0:
+                            return f"py_file_read({obj})"
+                        if method == "readline" and len(node.args) == 0:
+                            return f"py_file_readline({obj})"
+                        if method == "write" and len(node.args) == 1:
+                            return f"py_file_write({obj}, {self._expr(node.args[0])})"
+                        if method == "close" and len(node.args) == 0:
+                            return f"fclose({obj})"
+
+                recv_type = self._infer_type(node.func.value)
+                recv_expr = self._expr(node.func.value)
+                if recv_type == "const char *":
+                    if method == "strip" and len(node.args) == 0:
+                        return f"py_str_strip({recv_expr})"
+                    if method == "lower" and len(node.args) == 0:
+                        return f"py_str_lower({recv_expr})"
+                    if method == "upper" and len(node.args) == 0:
+                        return f"py_str_upper({recv_expr})"
+                    if method == "startswith" and len(node.args) == 1:
+                        return f"py_str_startswith({recv_expr}, {self._expr(node.args[0])})"
+                    if method == "endswith" and len(node.args) == 1:
+                        return f"py_str_endswith({recv_expr}, {self._expr(node.args[0])})"
+                    if method == "find" and len(node.args) == 1:
+                        return f"py_str_find({recv_expr}, {self._expr(node.args[0])})"
+                    if method == "replace" and len(node.args) == 2:
+                        return f"py_str_replace({recv_expr}, {self._expr(node.args[0])}, {self._expr(node.args[1])})"
+                    if method == "split":
+                        self.uses_strlists = True
+                        sep_expr = self._expr(node.args[0]) if node.args else '" "'
+                        return f"py_str_split({recv_expr}, {sep_expr})"
+
+            if isinstance(node.func, ast.Name):
+                if node.func.id == "open":
+                    self.uses_files = True
+                    if len(node.args) == 1:
+                        return f'py_file_open({self._expr(node.args[0])}, "r")'
+                    if len(node.args) == 2:
+                        return f"py_file_open({self._expr(node.args[0])}, {self._expr(node.args[1])})"
+                if node.func.id == "input":
+                    self.uses_files = True
+                    prompt = self._expr(node.args[0]) if node.args else '""'
+                    return f"py_input({prompt})"
+                if node.func.id == "len" and len(node.args) == 1:
+                    arg0 = node.args[0]
+                    if self._is_sys_argv(arg0):
+                        self.uses_argv = True
+                        return "(int64_t)sys_argv.len"
+                    arg_t = self._infer_type(arg0)
+                    arg_e = self._expr(arg0)
+                    if arg_t in ("IntList", "FloatList", "StrList", "StrIntDict", "StrStrDict"):
+                        return f"(int64_t)({arg_e}).len"
+                    if arg_t == "const char *":
+                        return f"(int64_t)strlen({arg_e})"
+                if node.func.id == "int" and len(node.args) == 1:
+                    arg0 = node.args[0]
+                    if self._infer_type(arg0) == "const char *":
+                        return f"(int64_t)strtoll({self._expr(arg0)}, NULL, 10)"
+                    return f"(int64_t)({self._expr(arg0)})"
+                if node.func.id == "float" and len(node.args) == 1:
+                    arg0 = node.args[0]
+                    if self._infer_type(arg0) == "const char *":
+                        return f"strtod({self._expr(arg0)}, NULL)"
+                    return f"(double)({self._expr(arg0)})"
+                if node.func.id == "str" and len(node.args) == 1:
+                    arg0 = node.args[0]
+                    arg_t = self._infer_type(arg0)
+                    if arg_t == "const char *":
+                        return self._expr(arg0)
+                    self.uses_fstr_helper = True
+                    if arg_t == "double":
+                        return f'py_format_str("%g", {self._expr(arg0)})'
+                    if arg_t == "bool":
+                        return f'({self._expr(arg0)} ? "True" : "False")'
+                    return f'py_format_str("%" PRId64 "", (int64_t)({self._expr(arg0)}))'
+                fn_name = self._safe_c_func_name(node.func.id)
+                args = ", ".join(self._expr(a) for a in node.args)
+                return f"{fn_name}({args})"
+        raise ValueError(f"Unsupported Python expression: {ast.dump(node)}")
+
+    @staticmethod
+    def _binop_symbol(op: ast.operator) -> str:
+        mapping = {
+            ast.Add: "+",
+            ast.Sub: "-",
+            ast.Mult: "*",
+            ast.Mod: "%",
+            ast.BitAnd: "&",
+            ast.BitOr: "|",
+            ast.BitXor: "^",
+            ast.LShift: "<<",
+            ast.RShift: ">>",
+        }
+        for cls, sym in mapping.items():
+            if isinstance(op, cls):
+                return sym
+        raise ValueError(f"Unsupported binary operator: {type(op).__name__}")
+
+    @staticmethod
+    def _cmp_symbol(op: ast.cmpop) -> str:
+        mapping = {
+            ast.Eq: "==",
+            ast.NotEq: "!=",
+            ast.Lt: "<",
+            ast.LtE: "<=",
+            ast.Gt: ">",
+            ast.GtE: ">=",
+        }
+        for cls, sym in mapping.items():
+            if isinstance(op, cls):
+                return sym
+        raise ValueError(f"Unsupported comparison operator: {type(op).__name__}")
+
+
+def _compile_macos_universal(
+    c_file: Path,
+    zig: str,
+    out_path: Path,
+) -> None:
+    """Build arm64 + x86_64 Mach-O slices and combine them into a universal binary."""
+    arm64_slice = out_path.with_suffix(".arm64")
+    x64_slice = out_path.with_suffix(".x86_64")
+    try:
+        for arch, slice_path in (("aarch64-macos.11.0", arm64_slice), ("x86_64-macos.11.0", x64_slice)):
+            cmd = [zig, "cc", "-target", arch, "-std=c17", "-O2", "-Wl,-S", str(c_file), "-o", str(slice_path)]
+            print(f"[build:{arch}] {' '.join(cmd)}")
+            subprocess.run(cmd, check=True)
+
+        lipo = shutil.which("lipo") or shutil.which("llvm-lipo")
+        if not lipo:
+            raise RuntimeError("lipo or llvm-lipo is required to create macos-universal binaries.")
+        lipo_cmd = [lipo, "-create", str(arm64_slice), str(x64_slice), "-output", str(out_path)]
+        print(f"[build:lipo] {' '.join(lipo_cmd)}")
+        subprocess.run(lipo_cmd, check=True)
+    finally:
+        arm64_slice.unlink(missing_ok=True)
+        x64_slice.unlink(missing_ok=True)
+
+
+def compile_target(
+    c_file: Path,
+    target: str,
+    release_root: Path,
+    custom_out: Optional[str],
+    link_math: bool = False,
+) -> None:
+    stem = c_file.stem
+    zig = shutil.which("zig")
+    targets = ["linux", "arm64", "windows", "macos", "macos-x64"] if target == "all" else [target]
+    math_flag = ["-lm"] if link_math else []
+
+    for t in targets:
+        out_dir = release_root / t
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        if t == "linux":
+            out_path = out_dir / (custom_out or stem)
+            cmd = ["gcc", "-std=c17", "-Wall", "-Wextra", "-O2", "-s", str(c_file), *math_flag, "-o", str(out_path)]
+        elif t == "arm64":
+            if not zig:
+                raise RuntimeError("zig is required for cross-compiling. Install Zig first.")
+            out_path = out_dir / (custom_out or stem)
+            cmd = [zig, "cc", "-target", "aarch64-linux-musl", "-static", "-std=c17", "-O2", "-s", str(c_file), *math_flag, "-o", str(out_path)]
+        elif t == "windows":
+            if not zig:
+                raise RuntimeError("zig is required for cross-compiling. Install Zig first.")
+            out_name = custom_out or f"{stem}.exe"
+            if not out_name.endswith(".exe"):
+                out_name += ".exe"
+            out_path = out_dir / out_name
+            cmd = [zig, "cc", "-target", "x86_64-windows-gnu", "-std=c17", "-O2", "-s", str(c_file), "-o", str(out_path)]
+        elif t == "macos":
+            if not zig:
+                raise RuntimeError("zig is required for cross-compiling. Install Zig first.")
+            out_path = out_dir / (custom_out or stem)
+            cmd = [zig, "cc", "-target", "aarch64-macos.11.0", "-std=c17", "-O2", "-Wl,-S", str(c_file), "-o", str(out_path)]
+        elif t == "macos-x64":
+            if not zig:
+                raise RuntimeError("zig is required for cross-compiling. Install Zig first.")
+            out_path = out_dir / (custom_out or stem)
+            cmd = [zig, "cc", "-target", "x86_64-macos.11.0", "-std=c17", "-O2", "-Wl,-S", str(c_file), "-o", str(out_path)]
+        elif t == "macos-universal":
+            if not zig:
+                raise RuntimeError("zig is required for cross-compiling. Install Zig first.")
+            out_path = out_dir / (custom_out or stem)
+            _compile_macos_universal(c_file, zig, out_path)
+            print(f"  -> Created {out_path}")
+            continue
+        else:
+            raise ValueError(f"Unknown target: {t}")
+
+        print(f"[build:{t}] {' '.join(cmd)}")
+        subprocess.run(cmd, check=True)
+
+        if t == "windows":
+            pdb_file = out_path.with_suffix(".pdb")
+            if pdb_file.exists():
+                pdb_file.unlink()
+
+        print(f"  -> Created {out_path}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Transpile type-annotated Python to C17 and cross-compile into release/<os>/."
+    )
+    parser.add_argument("source", type=Path, help="Input .py file")
+    parser.add_argument(
+        "-t",
+        "--target",
+        choices=["c-only", "linux", "arm64", "windows", "macos", "macos-x64", "macos-universal", "all"],
+        default="linux",
+        help="Target platform (default: linux)",
+    )
+    parser.add_argument(
+        "-r",
+        "--release-dir",
+        type=Path,
+        default=Path("release"),
+        help="Base release directory (default: ./release)",
+    )
+    parser.add_argument("-o", "--output", help="Custom output binary filename")
+    parser.add_argument(
+        "--clean-c",
+        action="store_true",
+        help="Remove the intermediate .c file after compiling",
+    )
+    args = parser.parse_args()
+
+    if not args.source.is_file():
+        print(f"Error: File not found: {args.source}", file=sys.stderr)
+        sys.exit(1)
+
+    transpiler = C17Transpiler()
+    c_code = transpiler.transpile(args.source.read_text(encoding="utf-8"))
+    c_file = args.source.with_suffix(".c")
+    c_file.write_text(c_code, encoding="utf-8")
+    print(f"[transpile] {args.source} -> {c_file}")
+
+    if args.target != "c-only":
+        try:
+            compile_target(
+                c_file,
+                args.target,
+                args.release_dir,
+                args.output if args.target != "all" else None,
+                link_math=transpiler.uses_math,
+            )
+            if args.clean_c:
+                c_file.unlink(missing_ok=True)
+        except (RuntimeError, subprocess.CalledProcessError) as exc:
+            print(f"Build failed: {exc}", file=sys.stderr)
+            sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
